@@ -3,6 +3,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
+#include "ggml-cuda/allreduce-p2p.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -1383,6 +1384,9 @@ struct ggml_backend_cuda_comm_context {
 
     ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
 
+    // One-shot AllReduce over peer-to-peer access for small tensors, next to NCCL. nullptr if unavailable.
+    ggml_cuda_ar_p2p *          ar_p2p = nullptr;
+
     // Number of ranks in the communicator when each rank is a separate process. Zero unless
     // comm_init_rank created this context.
     int                         world_size = 0;
@@ -1406,6 +1410,7 @@ struct ggml_backend_cuda_comm_context {
         }
 #endif // GGML_USE_NCCL
         ggml_cuda_ar_pipeline_free(ar_pipeline);
+        ggml_cuda_ar_p2p_free(ar_p2p);
     }
 };
 
@@ -1428,6 +1433,10 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         GGML_ASSERT(tensors[i] != nullptr);
         GGML_ASSERT(ggml_nelements(tensors[i]) == ne);
         GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
+    }
+
+    if (comm_ctx->ar_p2p != nullptr && ggml_cuda_ar_p2p_allreduce(comm_ctx->ar_p2p, comm_ctx->backends.data(), tensors)) {
+        return true;
     }
 
     // For small tensors, simply reduce them as FP32.
@@ -1604,6 +1613,9 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+        if (ggml_cuda_env_int("GGML_CUDA_AR_P2P", 1) != 0) {
+            ret->ar_p2p = ggml_cuda_ar_p2p_init(ret->dev_ids.data(), n);
+        }
         return;
     }
 
