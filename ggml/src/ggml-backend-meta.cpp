@@ -2449,7 +2449,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
 
                 const int i_delayed = get_i_delayed(i);
-                // a graph can end with a partial sum, e.g. the graph views of an eval callback or a split before a node on another backend
+                // a graph can end with a partial sum, e.g. the graph views for an eval callback
                 if (i_delayed + 1 == cgraph->n_nodes) {
                     reduce_last = split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
                 }
