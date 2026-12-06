@@ -895,6 +895,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             GGML_ASSERT(tensor->ne[axis] == 2*n_ff_exp);
             return {{n_ff_exp, 2}};
         }
+        if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight)) {
+            // some models such as Granite SWA have fused up + gate shared expert tensors named "up" tensors
+            const ggml_tensor * down_shexp = ud->model->get_tensor(("blk." + std::to_string(il) + ".ffn_down_shexp.weight").c_str());
+            GGML_ASSERT(down_shexp != nullptr);
+            if (tensor->ne[axis] == 2*down_shexp->ne[0]) {
+                return {{down_shexp->ne[0], 2}};
+            }
+        }
         return {{tensor->ne[axis], 1}};
     };
 
