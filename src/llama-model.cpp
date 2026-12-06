@@ -991,8 +991,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 blck_size_perf *= 2;
             }
 
-            // layers without attention (e.g. MoE-only hybrid layers) have n_gqa == 0; their tensors
-            // are handled by the FFN/other branches below, so keep the granularities non-zero here
+            // layers without attention (e.g. MoE-only hybrid layers) have n_gqa == 0; their tensors are handled by the FFN/other branches below, so keep the granularities non-zero here
             const int64_t granularity_q    = n_embd_q > 0 ? std::lcm(n_embd_q, blck_size_perf) : blck_size_perf;
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
             if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
