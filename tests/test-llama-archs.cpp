@@ -900,6 +900,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, std::vector<uint32_t>{n_ff, n_ff / 2, n_ff, n_ff});
     }
 
+    if (moe && arch == LLM_ARCH_GRANITE_SWA) {
+        // wide enough that -sm tensor splits the fused shared expert on 2 to 4 devices
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, uint32_t(512));
+    }
+
     if (arch == LLM_ARCH_ZONOS3) {
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE,            n_embd / 2);
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
