@@ -6,15 +6,20 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -2056,8 +2061,52 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
 
-    void *                               comm_ctx       = nullptr;
-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    void *                                    comm_ctx            = nullptr;
+    ggml_backend_comm_allreduce_tensor_t      comm_allreduce      = nullptr;
+    ggml_backend_comm_allreduce_tensor_rank_t comm_allreduce_rank = nullptr; // only set if the communicator supports it
+
+    // With comm_allreduce_rank, graph_compute drives each backend from its own thread, so the host costs of the
+    // graph launches and AllReduce calls of the backends overlap instead of adding up. GGML_META_THREADS=0 turns
+    // this off.
+    std::vector<std::thread> workers;
+    std::mutex               workers_mutex;
+    std::condition_variable  workers_start_cv;
+    std::condition_variable  workers_done_cv;
+    uint64_t                 workers_generation = 0; // incremented for every graph to compute
+    size_t                   workers_pending    = 0; // workers that have not yet enqueued the current graph
+    bool                     workers_stop       = false;
+    std::vector<ggml_status> workers_status;
+
+    // After each AllReduce, the workers wait until all of them have enqueued it. Without this, a worker can enqueue
+    // the next subgraph while the AllReduce of another device is not enqueued yet. If that subgraph loads a CUDA
+    // kernel for the first time, the driver waits for the device to finish its AllReduce, which waits for the other
+    // device, whose worker may be waiting for a lock that the first worker holds: a deadlock.
+    std::atomic<size_t>   barrier_count{0};
+    std::atomic<uint64_t> barrier_phase{0};
+    std::atomic<bool>     workers_failed{false};
+
+    // Returns false if another worker failed.
+    bool barrier_wait() {
+        const size_t   n     = backend_configs.size();
+        const uint64_t phase = barrier_phase.load(std::memory_order_acquire);
+        if (barrier_count.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
+            barrier_count.store(0, std::memory_order_relaxed);
+            barrier_phase.fetch_add(1, std::memory_order_release);
+            return !workers_failed.load(std::memory_order_relaxed);
+        }
+
+        for (int spins = 0; barrier_phase.load(std::memory_order_acquire) == phase; spins++) {
+            if (workers_failed.load(std::memory_order_relaxed)) {
+                return false;
+            }
+
+            if (spins >= 1024) {
+                std::this_thread::yield();
+            }
+        }
+
+        return !workers_failed.load(std::memory_order_relaxed);
+    }
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -2089,10 +2138,107 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+
+            const char * env = getenv("GGML_META_THREADS");
+            if (env == nullptr || atoi(env) != 0) {
+                auto allreduce_rank = (ggml_backend_comm_allreduce_tensor_rank_t)
+                    ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                        ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor_rank");
+                if (allreduce_rank != nullptr && allreduce_rank(comm_ctx, 0, nullptr)) {
+                    comm_allreduce_rank = allreduce_rank;
+                }
+            }
         }
     }
 
+    // Enqueues the subgraphs of backend j, each one but the last followed by its AllReduce.
+    ggml_status compute_backend(const size_t j) {
+        backend_config & bcj = backend_configs[j];
+        for (size_t i = 0; i < n_subgraphs; i++) {
+            ggml_cgraph * cgraph = bcj.cgraphs[i].cgraph_main;
+            ggml_status status = ggml_backend_graph_compute_async(bcj.backend, cgraph);
+            if (status == GGML_STATUS_SUCCESS && i < n_subgraphs - 1 &&
+                    !comm_allreduce_rank(comm_ctx, j, cgraph->nodes[cgraph->n_nodes - 1])) {
+                status = GGML_STATUS_FAILED;
+            }
+            if (status != GGML_STATUS_SUCCESS) {
+                workers_failed.store(true, std::memory_order_relaxed);
+                return status;
+            }
+
+            if (i < n_subgraphs - 1 && !barrier_wait()) {
+                return GGML_STATUS_FAILED;
+            }
+        }
+
+        return GGML_STATUS_SUCCESS;
+    }
+
+    void worker_main(const size_t j) {
+        uint64_t generation = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(workers_mutex);
+                workers_start_cv.wait(lock, [&] { return workers_stop || workers_generation != generation; });
+                if (workers_stop) {
+                    return;
+                }
+
+                generation = workers_generation;
+            }
+
+            workers_status[j] = compute_backend(j);
+            {
+                std::lock_guard<std::mutex> lock(workers_mutex);
+                if (--workers_pending == 0) {
+                    workers_done_cv.notify_one();
+                }
+            }
+        }
+    }
+
+    // Returns once every backend has enqueued its work, like the single-threaded path.
+    ggml_status compute_threaded() {
+        const size_t n_backends = backend_configs.size();
+        if (workers.empty()) {
+            workers_status.resize(n_backends);
+            for (size_t j = 0; j < n_backends; j++) {
+                workers.emplace_back(&ggml_backend_meta_context::worker_main, this, j);
+            }
+        }
+
+        barrier_count.store(0, std::memory_order_relaxed);
+        workers_failed.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(workers_mutex);
+            workers_pending = n_backends;
+            workers_generation++;
+        }
+        workers_start_cv.notify_all();
+        {
+            std::unique_lock<std::mutex> lock(workers_mutex);
+            workers_done_cv.wait(lock, [&] { return workers_pending == 0; });
+        }
+
+        for (const ggml_status status : workers_status) {
+            if (status != GGML_STATUS_SUCCESS) {
+                return status;
+            }
+        }
+
+        return GGML_STATUS_SUCCESS;
+    }
+
     ~ggml_backend_meta_context() {
+        {
+            std::lock_guard<std::mutex> lock(workers_mutex);
+            workers_stop = true;
+        }
+        workers_start_cv.notify_all();
+        for (std::thread & worker : workers) {
+            worker.join();
+        }
+
         if (comm_ctx != nullptr) {
             ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_configs[0].backend)), "ggml_backend_comm_free");
@@ -2741,6 +2887,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
+    if (n_backends > 1 && backend_ctx->comm_allreduce_rank != nullptr) {
+        return backend_ctx->compute_threaded();
+    }
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         for (size_t j = 0; j < n_backends; j++) {

@@ -1410,6 +1410,13 @@ struct ggml_backend_cuda_comm_context {
 };
 
 #ifdef GGML_USE_NCCL
+// Whether NCCL reduces a tensor of ne elements as FP32 rather than converting it to BF16 first.
+// The heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
+// It depends only on the tensor size and the number of ranks, so all ranks make the same choice.
+static bool ggml_cuda_nccl_reduce_as_f32(const size_t n_ranks, const int64_t ne) {
+    return (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
+}
+
 // AllReduce via NCCL. Reduces as FP32 for small tensors and BF16 for large
 // tensors (bandwidth-bound), then converts back to FP32.
 static bool ggml_backend_cuda_comm_allreduce_nccl(
@@ -1431,8 +1438,7 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     }
 
     // For small tensors, simply reduce them as FP32.
-    // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
-    if ((n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
+    if (ggml_cuda_nccl_reduce_as_f32(n_ranks, ne)) {
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
@@ -1483,6 +1489,52 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         CUDA_CHECK(cudaGetLastError());
     }
 
+    return true;
+}
+
+// AllReduce of the tensor of one rank, called by the thread that drives that rank's device.
+// NCCL allows this as long as each thread uses its own communicator.
+static bool ggml_backend_cuda_comm_allreduce_tensor_rank(void * comm_ctx_v, size_t rank, struct ggml_tensor * tensor) {
+    if (comm_ctx_v == nullptr) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    // only for the NCCL communicators of a single process (comms is empty if NCCL was not initialized)
+    const bool supported = !comm_ctx->comms.empty() && comm_ctx->world_size == 0;
+    if (tensor == nullptr || !supported) {
+        return supported;
+    }
+    GGML_ASSERT(rank < comm_ctx->backends.size());
+    GGML_ASSERT(ggml_is_contiguously_allocated(tensor));
+
+    const int64_t ne = ggml_nelements(tensor);
+    if (ne == 0) {
+        return true;
+    }
+
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[rank]->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+
+    if (ggml_cuda_nccl_reduce_as_f32(comm_ctx->n_ranks(), ne)) {
+        if ((tensor->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            CUDA_CHECK(cudaMemsetAsync(tensor->data, 0, ggml_nbytes(tensor), cuda_ctx->stream()));
+        }
+        NCCL_CHECK(ncclAllReduce(tensor->data, tensor->data, ne, ncclFloat, ncclSum, comm_ctx->comms[rank], cuda_ctx->stream()));
+        return true;
+    }
+
+    ggml_cuda_pool_alloc<nv_bfloat16> tmp(cuda_ctx->pool(), ne);
+    if (tensor->flags & GGML_TENSOR_FLAG_COMPUTE) {
+        ggml_get_to_bf16_cuda(GGML_TYPE_F32)(tensor->data, tmp.get(), ne, cuda_ctx->stream());
+    } else {
+        CUDA_CHECK(cudaMemsetAsync(tmp.get(), 0, ne * sizeof(nv_bfloat16), cuda_ctx->stream()));
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    NCCL_CHECK(ncclAllReduce(tmp.get(), tmp.get(), ne, ncclBfloat16, ncclSum, comm_ctx->comms[rank], cuda_ctx->stream()));
+
+    ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(tmp.get(), (float *) tensor->data, ne, cuda_ctx->stream());
+    CUDA_CHECK(cudaGetLastError());
     return true;
 }
 #endif // GGML_USE_NCCL
@@ -4869,6 +4921,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
         return (void *)ggml_backend_cuda_comm_init_rank;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor_rank") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_tensor_rank;
     }
 #endif // GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
