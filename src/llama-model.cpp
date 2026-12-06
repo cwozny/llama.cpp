@@ -890,7 +890,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return {{tensor->ne[axis], 1}};
         }
         if (std::regex_match(tensor_name, pattern_ffn_gate_up_weight)) {
-            const int64_t n_ff_exp = hparams.n_ff_exp(il);
+            // some models such as Granite SWA size their experts with n_ff and do not set n_ff_exp
+            const int64_t n_ff_exp = hparams.n_ff_exp(il) > 0 ? hparams.n_ff_exp(il) : tensor->ne[axis]/2;
             GGML_ASSERT(tensor->ne[axis] == 2*n_ff_exp);
             return {{n_ff_exp, 2}};
         }
