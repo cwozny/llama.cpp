@@ -2458,12 +2458,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
                 //     its compute flag disabled and thus gets its data zeroed out.
                 // If the AllReduce is delayed then the nodes until that point also need to have their compute flag disabled.
+                // Only the nodes that use the skipped data: nodes of later layers can come in between and must still run.
                 if (i_delayed > i) {
                     for (size_t j = 0; j < n_backends; j++) {
                         auto & bcj = backend_ctx->backend_configs[j];
                         if ((bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            std::set<const ggml_tensor *> skipped = {cgraph->nodes[i]};
                             for (int ii = i + 1; ii <= i_delayed; ii++) {
-                                bcj.nodes[ii]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                                const ggml_tensor * next = cgraph->nodes[ii];
+                                bool skip = (bcj.nodes[ii]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || skipped.count(next->view_src) > 0;
+                                for (int s = 0; !skip && s < GGML_MAX_SRC; s++) {
+                                    skip = next->src[s] != nullptr && skipped.count(next->src[s]) > 0;
+                                }
+                                if (skip) {
+                                    skipped.insert(next);
+                                    bcj.nodes[ii]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                                }
                             }
                         }
                     }
