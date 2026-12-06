@@ -228,6 +228,11 @@ extern "C" {
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
 
+    // AllReduce of the tensor of one rank of a communicator from comm_init, so that each backend can be driven by
+    // its own thread. Every rank must make the same calls in the same order. With tensor == NULL it does nothing
+    // and returns whether the communicator supports this.
+    typedef bool   (*ggml_backend_comm_allreduce_tensor_rank_t)(void * comm_ctx, size_t rank, struct ggml_tensor * tensor);
+
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
     // Set the number of threads for the backend
