@@ -142,6 +142,9 @@ granite             ,1   ,any     ,MUL+ADD                     ,      4
 granite             ,1   ,any     ,RMS_NORM+MUL                ,      5
 granite             ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 granite_swa         ,0   ,any     ,RMS_NORM+MUL                ,      5
+granite_swa         ,1   ,any     ,MUL+ADD                     ,      4
+granite_swa         ,1   ,any     ,RMS_NORM+MUL                ,      5
+granite_swa         ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 granitehybrid       ,0   ,any     ,RMS_NORM+MUL                ,      6
 granitemoe          ,0   ,any     ,RMS_NORM+MUL                ,      5
 granitemoe          ,1   ,any     ,MUL+ADD                     ,      4
