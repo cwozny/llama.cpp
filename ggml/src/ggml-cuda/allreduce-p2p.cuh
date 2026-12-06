@@ -18,5 +18,9 @@ ggml_cuda_ar_p2p * ggml_cuda_ar_p2p_init(const int * devices, size_t n_devices);
 void ggml_cuda_ar_p2p_free(ggml_cuda_ar_p2p * ar);
 
 // In-place sum of tensors[i], which is on the device of backends[i], enqueued on the stream of backends[i].
-// Returns false and does nothing if the tensors are not contiguous F32, are too large or are not aligned.
+// Returns false and does nothing if the tensors are not contiguous F32 or are too large.
 bool ggml_cuda_ar_p2p_allreduce(ggml_cuda_ar_p2p * ar, ggml_backend_t * backends, ggml_tensor ** tensors);
+
+// The same for the tensor of one rank, for the thread that drives that rank's GPU. All ranks must make the same calls
+// in the same order.
+bool ggml_cuda_ar_p2p_allreduce_rank(ggml_cuda_ar_p2p * ar, int rank, ggml_backend_t backend, ggml_tensor * tensor);

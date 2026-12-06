@@ -1521,6 +1521,11 @@ static bool ggml_backend_cuda_comm_allreduce_tensor_rank(void * comm_ctx_v, size
         return true;
     }
 
+    if (comm_ctx->ar_p2p != nullptr &&
+            ggml_cuda_ar_p2p_allreduce_rank(comm_ctx->ar_p2p, (int) rank, comm_ctx->backends[rank], tensor)) {
+        return true;
+    }
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[rank]->context;
     ggml_cuda_set_device(cuda_ctx->device);
 

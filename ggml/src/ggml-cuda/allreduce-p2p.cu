@@ -25,18 +25,22 @@ struct ggml_cuda_ar_p2p {
     int      devices[GGML_CUDA_AR_P2P_MAX_RANKS] = {};
     size_t   max_ne    = 0;
     unsigned long long * recv[GGML_CUDA_AR_P2P_MAX_RANKS] = {}; // value bits in the low half, tag in the high half
-    uint64_t n_calls   = 0;
+    // calls so far, per rank: with one thread per GPU, each rank counts its own calls
+    uint64_t n_calls[GGML_CUDA_AR_P2P_MAX_RANKS] = {};
 };
 
+// ne_send > ne refreshes the tags of the slots that small calls do not write: a slot that keeps a tag for 2^32 uses
+// of its half would hold the expected tag before the new value arrives.
 template <int n_ranks>
 static __global__ void ggml_cuda_ar_p2p_kernel(
-        float * __restrict__ data, const int ne, const int max_ne, const int rank, const uint32_t tag, const ggml_cuda_ar_p2p_args args) {
+        float * __restrict__ data, const int ne, const int ne_send, const int max_ne, const int rank, const uint32_t tag,
+        const ggml_cuda_ar_p2p_args args) {
     const int i_start = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride  = gridDim.x * blockDim.x;
 
     // send this rank's values to the slot of this rank on every other rank, value and tag in one 8-byte store
-    for (int i = i_start; i < ne; i += stride) {
-        const unsigned long long packed = ((unsigned long long) tag << 32) | __float_as_uint(data[i]);
+    for (int i = i_start; i < ne_send; i += stride) {
+        const unsigned long long packed = ((unsigned long long) tag << 32) | (i < ne ? __float_as_uint(data[i]) : 0u);
 #pragma unroll
         for (int k = 0; k < n_ranks; ++k) {
             if (k != rank) {
@@ -153,52 +157,62 @@ ggml_cuda_ar_p2p * ggml_cuda_ar_p2p_init(const int * devices, size_t n_devices) 
     return ar;
 }
 
-bool ggml_cuda_ar_p2p_allreduce(ggml_cuda_ar_p2p * ar, ggml_backend_t * backends, ggml_tensor ** tensors) {
-    const int     n  = ar->n_devices;
-    const int64_t ne = ggml_nelements(tensors[0]);
-    if (ne > (int64_t) ar->max_ne) {
-        return false;
-    }
-    for (int r = 0; r < n; ++r) {
-        const ggml_tensor * t = tensors[r];
-        if (t->type != GGML_TYPE_F32 || ggml_nelements(t) != ne || !ggml_is_contiguously_allocated(t)) {
-            return false;
-        }
-    }
+// Whether the P2P path takes the tensor. It must decide the same way on every rank, so it only looks at properties
+// that are the same on all ranks.
+static bool ggml_cuda_ar_p2p_supports(const ggml_cuda_ar_p2p * ar, const ggml_tensor * tensor) {
+    return tensor->type == GGML_TYPE_F32 && ggml_nelements(tensor) <= (int64_t) ar->max_ne && ggml_is_contiguously_allocated(tensor);
+}
+
+static void ggml_cuda_ar_p2p_launch(ggml_cuda_ar_p2p * ar, int rank, ggml_backend_t backend, ggml_tensor * tensor) {
+    const int n = ar->n_devices;
 
     // the two halves alternate, and the tag of each half grows by one per use, never 0
-    const int      half = (int) (ar->n_calls & 1);
-    const uint32_t tag  = (uint32_t) (ar->n_calls >> 1) + 1;
-    ar->n_calls++;
+    const uint64_t n_calls = ar->n_calls[rank]++;
+    const int      half    = (int) (n_calls & 1);
+    uint32_t       tag     = (uint32_t) (n_calls >> 1) + 1;
 
     ggml_cuda_ar_p2p_args args = {};
     for (int r = 0; r < n; ++r) {
         args.recv[r] = ar->recv[r] + (size_t) half * n * ar->max_ne;
     }
 
-    int ne_int = (int) ne;
-    int max_ne = (int) ar->max_ne;
-    const int n_blocks = std::max(1, std::min(GGML_CUDA_AR_P2P_MAX_BLOCKS, (ne_int + GGML_CUDA_AR_P2P_THREADS - 1) / GGML_CUDA_AR_P2P_THREADS));
-    const void * kernel = ggml_cuda_ar_p2p_kernel_ptr(n);
+    int ne      = (int) ggml_nelements(tensor);
+    int max_ne  = (int) ar->max_ne;
+    int ne_send = (tag & 0x3FFFFFFFu) == 1 ? max_ne : ne; // every 2^30 uses of a half, see the kernel
+    const int n_blocks = std::max(1, std::min(GGML_CUDA_AR_P2P_MAX_BLOCKS, (ne + GGML_CUDA_AR_P2P_THREADS - 1) / GGML_CUDA_AR_P2P_THREADS));
 
-    for (int r = 0; r < n; ++r) {
-        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backends[r]->context;
-        GGML_ASSERT(cuda_ctx->device == ar->devices[r]);
-        ggml_cuda_set_device(cuda_ctx->device);
-        cudaStream_t stream = cuda_ctx->stream();
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    GGML_ASSERT(cuda_ctx->device == ar->devices[rank]);
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
 
-        // a tensor that the meta backend did not compute holds no part of the sum
-        if ((tensors[r]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-            CUDA_CHECK(cudaMemsetAsync(tensors[r]->data, 0, ne * sizeof(float), stream));
-        }
-
-        float *  data       = (float *) tensors[r]->data;
-        int      rank       = r;
-        uint32_t tag_arg    = tag;
-        void *   kernel_args[] = { &data, &ne_int, &max_ne, &rank, &tag_arg, &args };
-        CUDA_CHECK(cudaLaunchKernel(kernel, dim3(n_blocks), dim3(GGML_CUDA_AR_P2P_THREADS), kernel_args, 0, stream));
+    // a tensor that the meta backend did not compute holds no part of the sum
+    if ((tensor->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        CUDA_CHECK(cudaMemsetAsync(tensor->data, 0, ne * sizeof(float), stream));
     }
 
+    float * data = (float *) tensor->data;
+    void *  kernel_args[] = { &data, &ne, &ne_send, &max_ne, &rank, &tag, &args };
+    CUDA_CHECK(cudaLaunchKernel(ggml_cuda_ar_p2p_kernel_ptr(n), dim3(n_blocks), dim3(GGML_CUDA_AR_P2P_THREADS), kernel_args, 0, stream));
+}
+
+bool ggml_cuda_ar_p2p_allreduce(ggml_cuda_ar_p2p * ar, ggml_backend_t * backends, ggml_tensor ** tensors) {
+    if (!ggml_cuda_ar_p2p_supports(ar, tensors[0])) {
+        return false;
+    }
+
+    for (int r = 0; r < ar->n_devices; ++r) {
+        ggml_cuda_ar_p2p_launch(ar, r, backends[r], tensors[r]);
+    }
+    return true;
+}
+
+bool ggml_cuda_ar_p2p_allreduce_rank(ggml_cuda_ar_p2p * ar, int rank, ggml_backend_t backend, ggml_tensor * tensor) {
+    if (!ggml_cuda_ar_p2p_supports(ar, tensor)) {
+        return false;
+    }
+
+    ggml_cuda_ar_p2p_launch(ar, rank, backend, tensor);
     return true;
 }
 
@@ -218,6 +232,14 @@ bool ggml_cuda_ar_p2p_allreduce(ggml_cuda_ar_p2p * ar, ggml_backend_t * backends
     GGML_UNUSED(ar);
     GGML_UNUSED(backends);
     GGML_UNUSED(tensors);
+    return false;
+}
+
+bool ggml_cuda_ar_p2p_allreduce_rank(ggml_cuda_ar_p2p * ar, int rank, ggml_backend_t backend, ggml_tensor * tensor) {
+    GGML_UNUSED(ar);
+    GGML_UNUSED(rank);
+    GGML_UNUSED(backend);
+    GGML_UNUSED(tensor);
     return false;
 }
 
